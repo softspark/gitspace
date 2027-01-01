@@ -4,6 +4,7 @@
 # Runs against a throwaway HOME so it never touches the developer's real
 # ~/.gitconfig, ~/.ssh/config or workspaces.conf. No network access required.
 set -uo pipefail
+unset GH_TOKEN GITHUB_TOKEN
 
 REPO="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 PASS=0
@@ -25,6 +26,7 @@ trap 'rm -rf "$SANDBOX"' EXIT
 
 export HOME="$SANDBOX/home"
 export GITSPACE_CONF="$HOME/.config/git/workspaces.conf"
+export GITSPACE_ROUTES="$HOME/.config/git/routes.gitconfig"
 export GITSPACE_LIB="$HOME/.config/git/hooks"
 mkdir -p "$HOME/.config/git/hooks" "$HOME/.ssh"
 
@@ -141,6 +143,16 @@ else
   ok "push over a non-aliased remote is refused"
 fi
 
+# A remote URL can carry credentials, including in its query string.
+git -C "$WS/push" remote set-url origin "https://gitlab.example.test/repo?token=push-fixture"
+out=$(cd "$WS/push" && sh "$GITSPACE_LIB/pre-push" origin </dev/null 2>&1)
+rc=$?
+if [ "$rc" -eq 1 ] && [[ "$out" == *"wrong key"* && "$out" != *push-fixture* ]]; then
+  ok "a wrong-key refusal hides the remote URL"
+else
+  bad "expected a wrong-key refusal without the remote URL"
+fi
+
 # A GitLab remote must not be judged by the gh account.
 git -C "$WS/push" remote set-url origin "gitlab-acme:group/sub/thing.git"
 printf 'github.com:\n  user: someone-else\n' > "$HOME/.config/gh/hosts.yml"
@@ -165,6 +177,144 @@ case "$out" in
   *CHAINED*) ok "the repository's own pre-push still runs" ;;
   *)         bad "repository hook was not chained" "output: $out" ;;
 esac
+
+# --------------------------------------------------------------------------
+head_ "workspace records"
+if command -v zsh >/dev/null 2>&1; then
+  records="$SANDBOX/records"
+  mkdir -p "$records"
+  printf '# fixture\n' > "$records/workspaces.conf"
+  record_command() {
+    HOME="$records" GITSPACE_CONF="$records/workspaces.conf" GITSPACE_ROUTES="$records/routes.gitconfig" zsh -c '
+      source "$1"; shift; gitspace "$@"
+    ' zsh "$REPO/gitspace.plugin.zsh" "$@" >/dev/null 2>&1
+  }
+
+  for field in --as --email --gh --alias --name path; do
+    value='bad|field'
+    case "$field" in
+      --email|--name) value=$'bad\nfield' ;;
+      --gh) value=$'bad\rfield' ;;
+    esac
+    args=("$records/new" "$field" "$value")
+    if [ "$field" = path ]; then args=("$records/$value" --as valid); fi
+    record_command add --email test@example.test "${args[@]}"
+    rc=$?
+    if [ "$rc" -eq 2 ] && [ "$(cat "$records/workspaces.conf")" = '# fixture' ]; then
+      ok "add rejects record separators in $field"
+    else
+      bad "add failed to reject a record separator in $field before writing"
+    fi
+  done
+
+  printf 'aXb|%s/other|other@example.test|||\n' "$records" >> "$records/workspaces.conf"
+  control="$SANDBOX/control.gitconfig"
+  printf '# control\n' > "$control"
+  if GITSPACE_ROUTES="$control" record_command add "$records/new" --as a.b --email test@example.test; then
+    ok "a dot in a new workspace name matches literally"
+  else
+    bad "a distinct workspace was treated as a duplicate"
+  fi
+  if GITSPACE_ROUTES="$control" record_command remove a.b && grep -q '^aXb|' "$records/workspaces.conf" &&
+      ! grep -Fq 'a.b|' "$records/workspaces.conf" && ! record_command remove 'a.*'; then
+    ok "remove matches only the exact workspace name"
+  else
+    bad "remove treated a workspace name as a pattern"
+  fi
+  if printf '# control\n' | cmp -s - "$control" && [ -f "$records/routes.gitconfig" ]; then
+    ok "add and remove leave inherited routes untouched in record tests"
+  else
+    bad "record tests wrote routes outside their fixture"
+  fi
+
+  printf 'aXb@example.test old\na.b@example.test stale\n' > "$records/allowed_signers"
+  printf 'ssh-ed25519 fixture\n' > "$records/key.pub"
+  if HOME="$records" GITSPACE_CONF="$records/workspaces.conf" zsh -c '
+      source "$1"; _gs_register_signer a.b@example.test "$HOME/key.pub"
+    ' zsh "$REPO/gitspace.plugin.zsh" &&
+      [ "$(cat "$records/allowed_signers")" = 'aXb@example.test old
+a.b@example.test namespaces="git" ssh-ed25519 fixture' ]; then
+    ok "signer registration replaces only the exact address"
+  else
+    bad "signer registration changed the wrong records"
+  fi
+
+  for name in '' '#hidden' $' \t#hidden'; do
+    args=("$records/hidden" --as "$name")
+    if [ -z "$name" ]; then args=(/); fi
+    cp "$records/workspaces.conf" "$records/before"
+    record_command add "${args[@]}" --email test@example.test
+    rc=$?
+    if [ "$rc" -eq 2 ] && cmp -s "$records/before" "$records/workspaces.conf" && [ ! -d "$records/hidden" ]; then
+      ok "add rejects an empty or commented workspace name before writing"
+    else
+      bad "add accepted an empty or commented workspace name"
+    fi
+  done
+  if record_command add "$records/visible" --as 'team #1' --email test@example.test &&
+      record_command remove 'team #1'; then
+    ok "a hash inside a workspace name remains valid"
+  else
+    bad "a hash inside a workspace name broke registration or removal"
+  fi
+
+  # Fail only the rewrite, leaving the workspace lookup and path helpers intact.
+  for failure in signer:awk signer:print signer:mv remove:awk remove:mv; do
+    work="$SANDBOX/$failure"
+    mkdir -p "$work"
+    target=allowed_signers
+    if [[ "$failure" == remove:* ]]; then target=workspaces.conf; fi
+    cp "$records/$target" "$work/$target"
+    HOME="$work" TMPDIR="$work" GITSPACE_CONF="$work/workspaces.conf" \
+      GITSPACE_ROUTES="$work/routes.gitconfig" zsh -s -- "$REPO/gitspace.plugin.zsh" "$failure" "$records/key.pub" <<'ZSH'
+source "$1"
+failure=$2
+awk() {
+  if [[ "$failure" == *:awk && "${argv[-1]}" == "$HOME/"* ]]; then return 1; fi
+  command awk "$@"
+}
+print() {
+  if [[ "$failure" == signer:print && "$*" == *namespaces=* ]]; then return 1; fi
+  builtin print "$@"
+}
+mv() {
+  if [[ "$failure" == *:mv ]]; then return 1; fi
+  command mv "$@"
+}
+if [[ "$failure" == signer:* ]]; then
+  _gs_register_signer a.b@example.test "$3"
+else
+  gitspace remove aXb
+fi
+ZSH
+    rc=$?
+    if [ "$rc" -eq 1 ] && cmp -s "$records/$target" "$work/$target" &&
+        [ "$(find "$work" ! -path "$work" -print)" = "$work/$target" ]; then
+      ok "$failure preserves the original and leaves no temporary file"
+    else
+      bad "$failure failed to protect the original or clean up"
+    fi
+  done
+
+  cp "$records/workspaces.conf" "$records/before"
+  HOME="$records" GITSPACE_CONF="$records/workspaces.conf" GITSPACE_ROUTES="$records/routes.gitconfig" \
+    zsh -s -- "$REPO/gitspace.plugin.zsh" >/dev/null 2>&1 <<'ZSH'
+source "$1"
+_gs_git_can_sign_ssh() { return 0; }
+_gs_alias_host() { print github.com; }
+_gs_alias_key() { print -r -- "$HOME/key"; }
+_gs_register_signer() { return 1; }
+gitspace add "$HOME/failed" --email test@example.test --alias github-test --sign
+ZSH
+  rc=$?
+  if [ "$rc" -eq 1 ] && cmp -s "$records/before" "$records/workspaces.conf" && [ ! -e "$records/.gitconfig-failed" ]; then
+    ok "add stops before registration when the signer update fails"
+  else
+    bad "add ignored a failed signer update"
+  fi
+else
+  skip "workspace records (zsh unavailable)"
+fi
 
 # --------------------------------------------------------------------------
 head_ "signing (--sign)"
@@ -419,8 +569,7 @@ head_ "gh wrapper"
 #
 # Two directories: the wrapper goes in the first, a stub standing in for the
 # real gh in the second. The stub answers `auth token --user X` with a token
-# naming the account, and otherwise reports the GH_TOKEN it was handed — which
-# is the whole contract in one line of output.
+# naming the account. Other commands report only which fixture matched.
 GHBIN="$SANDBOX/ghbin"
 GHREAL="$SANDBOX/ghreal"
 mkdir -p "$GHBIN" "$GHREAL"
@@ -431,15 +580,28 @@ if [ "${1:-}" = auth ] && [ "${2:-}" = token ]; then
   printf 'tok-for-%s\n' "${4:-}"
   exit 0
 fi
-printf 'ran=%s GH_TOKEN=%s\n' "${1:-}" "${GH_TOKEN:-<unset>}"
+case "${GH_TOKEN:-}" in
+  '') token='<unset>' ;;
+  tok-for-acme-bot) token=workspace ;;
+  caller-token) token=caller ;;
+  *) token=unexpected ;;
+esac
+printf 'ran=%s GH_TOKEN=%s\n' "${1:-}" "$token"
 STUBGH
 chmod +x "$GHREAL/gh"
+
+out=$(GH_TOKEN=unexpected-fixture "$GHREAL/gh" api user)
+if [[ "$out" == "ran=api GH_TOKEN=unexpected" ]]; then
+  ok "the gh stub hides unexpected tokens"
+else
+  bad "the gh stub failed to redact an unexpected token"
+fi
 
 wrapped() { ( cd "$1" && PATH="$GHBIN:$GHREAL:/usr/bin:/bin" gh "${@:2}" 2>&1 ); }
 
 out=$(wrapped "$WS" api user)
 case "$out" in
-  *"GH_TOKEN=tok-for-acme-bot"*) ok "the workspace account is used without switching" ;;
+  *"GH_TOKEN=workspace"*) ok "the workspace account is used without switching" ;;
   *) bad "wrapper did not supply the workspace account" "$out" ;;
 esac
 
@@ -470,7 +632,7 @@ esac
 # better than the caller.
 out=$( cd "$WS" && PATH="$GHBIN:$GHREAL:/usr/bin:/bin" GH_TOKEN=caller-token gh api user 2>&1 )
 case "$out" in
-  *"GH_TOKEN=caller-token"*) ok "a token the caller set is not overridden" ;;
+  *"GH_TOKEN=caller"*) ok "a token the caller set is not overridden" ;;
   *) bad "wrapper overrode the caller's GH_TOKEN" "$out" ;;
 esac
 

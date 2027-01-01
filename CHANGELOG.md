@@ -7,6 +7,22 @@ Versioning follows [Semantic Versioning](https://semver.org/).
 
 ---
 
+## Unreleased
+
+### Security
+- `gitspace add` rejects empty workspace names and names whose first
+  non-whitespace character is `#`. Use `--as` to choose another name.
+- Signer updates and workspace removal keep the original file and clean up
+  temporary files on failure. `add --sign` stops if it cannot update the signer.
+- Tests isolate generated routes from the caller's `GITSPACE_ROUTES` file.
+- Wrong-key refusals omit the remote URL, remote name and workspace details.
+- The test suite clears inherited GitHub tokens. The `gh` stub reports only
+  fixture labels in command diagnostics.
+- `gitspace add` rejects pipes and line breaks in workspace fields and line
+  breaks in `--name` before writing any files.
+- `add` and `remove` match exact workspace names. Signer updates match exact
+  e-mail addresses, so dots and other pattern characters cannot select other entries.
+
 ## v1.4.0 -- Owner routes outside the workspace (2026-10-14)
 
 ### Fixed

@@ -22,7 +22,12 @@ Hidden directories such as `.worktrees/` are included in traversal.
 `GITSPACE_BIN` select installed hook and wrapper directories. Register with
 `gitspace add <path> --email <address>`; optional `--name`, `--gh`,
 `--alias`, `--as` and `--sign` configure identity, routing and signing.
-SSH aliases must already exist.
+SSH aliases must already exist. Workspace fields cannot contain pipes or line
+breaks. The separate `--name` value must fit on one line. Registration and
+removal match exact workspace names. Signing updates only the exact e-mail address.
+Use `--as` if the derived name is empty or starts with `#` after optional
+whitespace. A failed signer update stops registration. Both signer updates
+and workspace removal preserve the original file on write or rename errors.
 
 `gitspace install`, `add` and `remove` regenerate
 `~/.config/git/routes.gitconfig` (next to `GITSPACE_CONF`, override with

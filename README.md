@@ -43,6 +43,7 @@ surfaces weeks later in someone else's repository — or in a compliance review.
    so git refuses to guess an identity from `username@hostname`.
 2. **Hooks.** `pre-commit` and `pre-push` check the e-mail, the SSH alias and the
    active `gh` account against the workspace the repository sits in.
+   A wrong-key refusal omits the remote URL because it can contain credentials.
 3. **URL rewriting.** `url.<alias>.insteadOf` forces every remote in a workspace
    onto that workspace's key. An owner route sends the repositories of the
    workspace's `gh` account over the same key from any directory, so a git run
@@ -139,7 +140,12 @@ survive that.
 
 ### `workspaces.conf`
 
-One workspace per line:
+Each line holds one workspace. `gitspace add` rejects pipes (`|`) and line
+breaks in these fields. The separate `--name` option also rejects line breaks.
+Both `add` and `remove` match workspace names literally.
+If the directory name is empty or its first non-whitespace character is
+`#`, choose a different workspace name with `--as`. A name like `team #1`
+is valid.
 
 ```
 name|path|email|gh-account|ssh-alias[,ssh-alias...]|[sign]
@@ -148,6 +154,11 @@ name|path|email|gh-account|ssh-alias[,ssh-alias...]|[sign]
 `gh-account` may be empty for workspaces that do not use GitHub. The sixth field
 carries the signing flag and may be absent — rows written before signing existed
 keep working.
+
+When removing a workspace or updating a signer, gitspace writes a temporary
+file beside the original. If the update fails, gitspace keeps the original
+and removes the temporary file. A failed signer update stops `add --sign`
+before it registers the workspace.
 
 ## Usage
 
@@ -267,7 +278,8 @@ gitspace add ~/Workspace/Acme --email dev@acme.com --alias github-acme --sign
 
 Commits and tags are then signed with that workspace's SSH key. The public key is
 added to `~/.config/git/allowed_signers`, so `git log --show-signature` verifies
-locally and not only on the forge. Add the same key to the forge **as a signing
+locally and not only on the forge. Re-registering a signer replaces only the
+entry for that exact e-mail address. Add the same key to the forge **as a signing
 key** — GitHub and GitLab keep signing keys separate from authentication keys, and
 uploading it once as an auth key is not enough.
 

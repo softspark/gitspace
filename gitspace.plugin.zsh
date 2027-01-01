@@ -164,12 +164,19 @@ _gs_git_can_sign_ssh() {
 _gs_register_signer() {
   local mail="$1" pub="$2" f=$(_gs_allowed_signers) tmp
   [[ -r "$pub" ]] || return 1
-  mkdir -p "${f:h}"
-  touch "$f"
-  tmp=$(mktemp)
-  grep -v "^${mail} " "$f" > "$tmp" 2>/dev/null
-  print -r -- "$mail namespaces=\"git\" $(< "$pub")" >> "$tmp"
-  mv "$tmp" "$f"
+  local key
+  key=$(< "$pub") || return 1
+  mkdir -p "${f:h}" || return 1
+  tmp=$(mktemp "$f.XXXXXXXX") || return 1
+  {
+    if [[ -e "$f" ]]; then
+      GS_MAIL="$mail" awk 'index($0, ENVIRON["GS_MAIL"] " ") != 1' "$f" > "$tmp" || return 1
+    fi
+    print -r -- "$mail namespaces=\"git\" $key" >> "$tmp" || return 1
+    mv "$tmp" "$f" || return 1
+  } always {
+    [[ ! -e "$tmp" ]] || command rm -f -- "$tmp"
+  }
 }
 
 # --- directory change announcement -------------------------------------------
@@ -374,6 +381,12 @@ _gs_install() {
   print -P "\nNext:  gitspace add <path> --email <address>"
 }
 
+_gs_has_workspace() {
+  _gs_rows | GS_NAME="$1" awk -F '[|]' '
+    NF > 1 && $1 "" == ENVIRON["GS_NAME"] { found = 1 }
+    END { exit !found }'
+}
+
 _gs_add() {
   emulate -L zsh
   local wspath="" mail="" acct="" aliases="" uname="" as="" sign=""
@@ -400,6 +413,22 @@ _gs_add() {
   [[ "$wspath" != /* ]] && wspath="$PWD/$wspath"
   wspath=${wspath:a}
   local ws=${as:-${wspath:t}}
+  if [[ -z "$ws" || "$ws" =~ '^[[:space:]]*#' ]]; then
+    print -u2 "gitspace add: use --as to give the workspace a nonempty name that does not start with # after whitespace"
+    return 2
+  fi
+
+  local field
+  for field in "$ws" "$wspath" "$mail" "$acct" "$aliases"; do
+    if [[ "$field" == *[\|$'\r\n']* ]]; then
+      print -u2 "gitspace add: workspace fields cannot contain pipes or line breaks"
+      return 2
+    fi
+  done
+  if [[ "$uname" == *[$'\r\n']* ]]; then
+    print -u2 "gitspace add: --name cannot contain line breaks"
+    return 2
+  fi
 
   if [[ ! -d "$wspath" ]]; then
     mkdir -p "$wspath" || return 1
@@ -408,7 +437,7 @@ _gs_add() {
 
   [[ -f "$GITSPACE_CONF" ]] || _gs_install >/dev/null
 
-  if _gs_rows | grep -q "^$ws|"; then
+  if _gs_has_workspace "$ws"; then
     print -P "%F{red}x workspace '$ws' already exists in $GITSPACE_CONF%f"
     print -P "   remove it first:  gitspace remove $ws"
     return 1
@@ -462,6 +491,10 @@ _gs_add() {
       print -P "   ssh signing needs the .pub beside the private key"
       return 1
     fi
+    if ! _gs_register_signer "$mail" "$signkey.pub"; then
+      print -u2 "gitspace add: could not update allowed_signers"
+      return 1
+    fi
   fi
 
   print -r -- "$ws|$wspath|$mail|$acct|$aliases|$sign" >> "$GITSPACE_CONF"
@@ -506,8 +539,6 @@ _gs_add() {
     fi
   } > "$inc"
 
-  [[ -n "$signkey" ]] && _gs_register_signer "$mail" "$signkey.pub"
-
   local gc="$HOME/.gitconfig"
   if ! _gs_has_include "$wspath"; then
     {
@@ -533,10 +564,17 @@ _gs_add() {
 _gs_remove() {
   local ws="$1"
   [[ -n "$ws" ]] || { print -u2 "usage: gitspace remove <name>"; return 2 }
-  _gs_rows | grep -q "^$ws|" || { print -P "%F{red}x no workspace named '$ws'%f"; return 1 }
+  _gs_has_workspace "$ws" || { print -P "%F{red}x no workspace named '$ws'%f"; return 1 }
 
-  local tmp=$(mktemp)
-  grep -v "^$ws|" "$GITSPACE_CONF" > "$tmp" && mv "$tmp" "$GITSPACE_CONF"
+  local tmp
+  tmp=$(mktemp "$GITSPACE_CONF.XXXXXXXX") || return 1
+  {
+    GS_NAME="$ws" awk -F '[|]' 'NF < 2 || $1 "" != ENVIRON["GS_NAME"]' \
+      "$GITSPACE_CONF" > "$tmp" || return 1
+    mv "$tmp" "$GITSPACE_CONF" || return 1
+  } always {
+    [[ ! -e "$tmp" ]] || command rm -f -- "$tmp"
+  }
   _gs_routes_write
   print -P "%F{green}v%f removed the entry from $GITSPACE_CONF and its owner route"
   print -P "%F{yellow}!%f left in place (delete by hand if you want them gone):"

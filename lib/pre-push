@@ -17,8 +17,7 @@ IFS=$OLDIFS
 if [ -z "$MATCHED" ]; then
   case "$URL" in
     https://github.com/*|git@github.com:*|https://gitlab*|git@gitlab*|ssh://git@*)
-      die "wrong key" "Remote '$1' is $URL — it would use the default key.
-  Workspace '$WS' allows: ${EXP_SSH:-<none>}" ;;
+      die "wrong key" "This remote would use the default key. Use an SSH alias configured for this workspace." ;;
     *) ;;   # another host - not our business
   esac
 fi
